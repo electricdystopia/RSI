@@ -306,13 +306,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--cache", default=None, help="LLM disk-cache directory")
+    ap.add_argument(
+        "--extra-body",
+        default=None,
+        help='JSON merged into local: requests, e.g. \'{"chat_template_kwargs": {"enable_thinking": false}}\'',
+    )
     a = ap.parse_args(argv)
 
     from ..cli import load_problem
     from ..core.llm import get_llm
 
     dom, seed_art, sim = load_problem(a.problem, seed=a.seed)
-    teacher = sim if a.teacher == "sim" else get_llm(a.teacher, cache_dir=a.cache)
+    kw = {"extra_body": json.loads(a.extra_body)} if a.extra_body else {}
+    teacher = sim if a.teacher == "sim" else get_llm(a.teacher, cache_dir=a.cache, **kw)
     harness = a.harness or seed_art
     try:
         m = export_sft(

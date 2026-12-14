@@ -145,6 +145,37 @@ def test_resume_after_partial(env, tmp_path):
     assert again["n_train"] + again["n_valid"] == full["n_train"] + full["n_valid"]
 
 
+def test_cli_extra_body_reaches_get_llm(env, tmp_path, monkeypatch):
+    import rsi.cli
+    import rsi.core.llm
+
+    dom, sim = env
+    seen = {}
+
+    def fake_get_llm(spec, **kw):
+        seen.update(spec=spec, **kw)
+        return sim
+
+    monkeypatch.setattr(rsi.cli, "load_problem", lambda *a, **k: (dom, dom.seed_artifact(), sim))
+    monkeypatch.setattr(rsi.core.llm, "get_llm", fake_get_llm)
+    body = '{"chat_template_kwargs": {"enable_thinking": false}}'
+    rc = main(
+        [
+            "--problem",
+            "bbeh",
+            "--teacher",
+            "local:m@http://x",
+            "--out",
+            str(tmp_path),
+            "--n-samples",
+            "1",
+            "--extra-body",
+            body,
+        ]
+    )
+    assert rc == 0 and seen["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+
+
 def test_cli_help(capsys):
     with pytest.raises(SystemExit) as e:
         main(["--help"])
