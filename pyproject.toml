@@ -36,6 +36,7 @@ Changelog = "https://github.com/GaryTang32/RSI/blob/main/CHANGELOG.md"
 science = ["scipy>=1.10", "scikit-learn>=1.3", "matplotlib>=3.7"]
 api = ["anthropic>=0.40"]
 dev = ["pytest>=7"]
+distill = ["mlx-lm>=0.20"]
 docs = ["mkdocs>=1.6", "mkdocs-material>=9.5", "mkdocstrings[python]>=0.26"]
 
 [project.scripts]
