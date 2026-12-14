@@ -11,11 +11,14 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import warnings
 from collections.abc import Callable
 from dataclasses import asdict, astuple, dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 MODEL_ALIASES = {
     "haiku": "claude-haiku-4-5-20251001",
@@ -360,6 +363,92 @@ class AnthropicAPI(LLM):
         return LLMResponse(text="", usage=Usage(1, 0, 0, 0.0, time.time() - t0), model=self.model, error=last)
 
 
+class OpenAICompatLLM(LLM):
+    """OpenAI-compatible ``/v1/chat/completions`` backend (``mlx_lm.server``, vLLM, Ollama); stdlib only, $0 cost."""
+
+    DEFAULT_BASE_URL = "http://127.0.0.1:8080"
+
+    def __init__(
+        self,
+        model: str,
+        *,
+        base_url: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int = 4096,
+        extra_body: dict | None = None,
+        timeout_s: float = 300.0,
+        retries: int = 3,
+        backoff_s: float = 1.0,
+        api_key: str | None = None,
+    ) -> None:
+        super().__init__()
+        self.model = model
+        self.base_url = (base_url or self.DEFAULT_BASE_URL).rstrip("/")
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.extra_body = dict(extra_body) if extra_body else {}
+        self.timeout_s = timeout_s
+        self.retries = retries
+        self.backoff_s = backoff_s
+        self.api_key = api_key or os.environ.get("OPENAI_API_KEY")
+        # everything that changes replies is part of the name the caches key on
+        host = urlparse(self.base_url).netloc or self.base_url
+        self.name = f"local:{model}@{host}"
+        if self.temperature != 0.0:
+            self.name += f"@T={self.temperature}"
+        if self.max_tokens != 4096:
+            self.name += f"@max_tokens={self.max_tokens}"
+        if self.extra_body:
+            digest = hashlib.sha256(json.dumps(self.extra_body, sort_keys=True).encode()).hexdigest()[:8]
+            self.name += f"@extra={digest}"
+
+    def _complete(self, prompt, *, system, max_tokens, seed) -> LLMResponse:
+        body = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system or DEFAULT_SYSTEM},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": self.temperature,
+            "max_tokens": max_tokens or self.max_tokens,
+            **self.extra_body,
+        }
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        t0 = time.time()
+        last = "unknown"
+        for attempt in range(max(1, self.retries)):
+            retryable = True
+            try:
+                req = urllib.request.Request(
+                    f"{self.base_url}/v1/chat/completions", data=json.dumps(body).encode(), headers=headers
+                )
+                with urllib.request.urlopen(req, timeout=self.timeout_s) as r:
+                    data = json.loads(r.read())
+                choice = data["choices"][0]
+                text = choice["message"].get("content") or ""
+                u = data.get("usage") or {}
+                in_tok = int(u.get("prompt_tokens") or estimate_tokens((system or DEFAULT_SYSTEM) + prompt))
+                out_tok = int(u.get("completion_tokens") or estimate_tokens(text))
+                usage = Usage(1, in_tok, out_tok, 0.0, time.time() - t0)
+                raw = {"stop_reason": choice.get("finish_reason")}
+                return LLMResponse(text=text, usage=usage, model=self.model, raw=raw)
+            except urllib.error.HTTPError as e:
+                last = f"HTTP {e.code}: {e.reason}"
+                retryable = e.code >= 500 or e.code == 429
+            except (urllib.error.URLError, OSError, TimeoutError) as e:  # connection refused, reset, timeout
+                last = repr(e)
+            except (ValueError, KeyError, IndexError, TypeError, AttributeError) as e:  # malformed reply
+                last = f"bad response: {e!r}"
+                retryable = False
+            if not retryable:
+                break
+            if attempt + 1 < self.retries:
+                time.sleep(self.backoff_s * 2**attempt)
+        return LLMResponse(text="", usage=Usage(1, 0, 0, 0.0, time.time() - t0), model=self.model, error=last)
+
+
 class CachedLLM(LLM):
     """Disk cache in front of ``inner``, keyed by (model, system, prompt, max_tokens, seed); ``offline`` never calls."""
 
@@ -439,7 +528,10 @@ def artifact_usage(resp: LLMResponse) -> Usage:
 
 
 def get_llm(spec: str = "mock", *, cache_dir: str | None = None, **kw: Any) -> LLM:
-    """Backend from ``mock`` | ``claude:<model>`` | ``api:<model>`` | ``auto:<model>`` (API if a key is set)."""
+    """Backend from ``mock`` | ``claude:<model>`` | ``api:<model>`` | ``auto:<model>`` (API if a key is set)
+    | ``local:<model>[@<base_url>]`` (OpenAI-compatible server such as ``mlx_lm.server``, vLLM or Ollama; base_url
+    defaults to ``http://127.0.0.1:8080``, e.g. ``local:mlx-community/Qwen3-4B-4bit@http://127.0.0.1:8080``;
+    calls are $0). Extra keyword args go to the backend; ``cache_dir`` wraps it in a :class:`CachedLLM`."""
     kind, _, model = spec.partition(":")
     model = model or "haiku"
     if kind == "mock":
@@ -448,6 +540,11 @@ def get_llm(spec: str = "mock", *, cache_dir: str | None = None, **kw: Any) -> L
         llm = ClaudeCLI(model, **kw)
     elif kind == "api":
         llm = AnthropicAPI(model, **kw)
+    elif kind == "local":
+        name, _, base_url = spec.partition(":")[2].partition("@")
+        if not name:
+            raise ValueError(f"local spec needs a model: local:<model>[@<base_url>], got {spec!r}")
+        llm = OpenAICompatLLM(name, base_url=base_url or None, **kw)
     elif kind == "auto":
         llm = AnthropicAPI(model, **kw) if os.environ.get("ANTHROPIC_API_KEY") else ClaudeCLI(model, **kw)
     else:

@@ -182,6 +182,16 @@ def cmd_experiment(a) -> int:
     return subprocess.call([sys.executable, str(script), *a.rest], cwd=str(REPO))
 
 
+def cmd_distill(a) -> int:
+    if a.dcmd == "export":
+        from .distill.export import main as export_main
+
+        return export_main(a.rest)
+    from .distill.train import run_train_args
+
+    return run_train_args(a)
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="rsi", description="Recursive self-improvement toolkit")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -228,6 +238,19 @@ def main(argv=None) -> int:
     x.add_argument("rest", nargs=argparse.REMAINDER)
     x.set_defaults(fn=cmd_experiment)
 
+    d = sub.add_parser("distill", help="SFT export and LoRA training for distillation")
+    dsub = d.add_subparsers(dest="dcmd", required=True)
+    de = dsub.add_parser("export", help="rsi.distill.export (remaining args are passed through)")
+    de.add_argument("rest", nargs=argparse.REMAINDER)
+    dt = dsub.add_parser("train", help="LoRA fine-tune with mlx_lm on an export dir")
+    from .distill.train import add_train_args
+
+    add_train_args(dt)
+    d.set_defaults(fn=cmd_distill)
+
+    raw = sys.argv[1:] if argv is None else list(argv)
+    if raw[:2] == ["distill", "export"]:  # argparse REMAINDER mishandles a leading option, so pass through verbatim
+        return cmd_distill(argparse.Namespace(dcmd="export", rest=raw[2:]))
     a = p.parse_args(argv)
     return a.fn(a)
 
