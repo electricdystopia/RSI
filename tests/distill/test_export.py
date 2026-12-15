@@ -69,6 +69,21 @@ def test_only_correct_kept_and_keep_per_task(env, tmp_path):
     assert len(rows) == len(m["task_ids"]) and all(r["messages"][-1]["content"].startswith("pad ANSWER") for r in rows)
 
 
+def test_identical_samples_are_deduplicated(env, tmp_path):
+    dom, _ = env
+    tgt = {t.input: t.target for t in dom.tasks.tasks.values()}
+
+    def same(p, s, seed, i):  # a temperature-0 teacher: every sample identical
+        q = next(q for q in tgt if q in p)
+        return f"ANSWER: {tgt[q]}"
+
+    m = export_sft(dom, dom.tasks, dom.seed_artifact(), MockLLM(same), tmp_path, n_samples=3, keep_per_task=2)
+    rows = read(tmp_path / "train.jsonl") + read(tmp_path / "valid.jsonl")
+    assert len(rows) == len(m["task_ids"])  # one per task, not two
+    assert len({json.dumps(r, sort_keys=True) for r in rows}) == len(rows)
+    assert m["totals"]["duplicates"] == 2 * len(m["task_ids"])
+
+
 def test_too_long_dropped(env, tmp_path):
     dom, sim = env
     m = export_sft(dom, dom.tasks, dom.seed_artifact(), sim, tmp_path, n_samples=2, max_seq_chars=50)

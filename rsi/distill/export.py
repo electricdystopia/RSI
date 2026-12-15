@@ -194,8 +194,15 @@ def export_sft(
                 continue
             passed.append(c)
         passed.sort(key=lambda c: len(c["assistant"]))
-        for c in passed[:keep_per_task]:
-            kept.append(c)
+        # identical completions (e.g. a temperature-0 teacher) would be trained on twice: keep one of each
+        seen, n_duplicate = set(), 0
+        for c in passed:
+            key = (c["system"], c["user"], c["assistant"])
+            if key in seen:
+                n_duplicate += 1
+            elif len(kept) < keep_per_task:
+                seen.add(key)
+                kept.append(c)
         row = {
             "task_id": task.id,
             "family": task.family,
@@ -203,6 +210,7 @@ def export_sft(
             "n_infra": n_infra,
             "n_pass": len(passed) + too_long,
             "n_too_long": too_long,
+            "n_duplicate": n_duplicate,
             "n_multi_call": sum(1 for s in samples if s["n_calls"] > 1),
             "kept": kept,
         }
@@ -248,7 +256,16 @@ def export_sft(
     for r in rows:
         d = fams.setdefault(
             r["family"],
-            {"tasks": 0, "tasks_kept": 0, "samples": 0, "samples_passed": 0, "kept": 0, "dropped": 0, "too_long": 0},
+            {
+                "tasks": 0,
+                "tasks_kept": 0,
+                "samples": 0,
+                "samples_passed": 0,
+                "kept": 0,
+                "dropped": 0,
+                "too_long": 0,
+                "duplicates": 0,
+            },
         )
         d["tasks"] += 1
         d["tasks_kept"] += bool(r["kept"])
@@ -256,6 +273,7 @@ def export_sft(
         d["samples_passed"] += r["n_pass"]
         d["kept"] += len(r["kept"])
         d["too_long"] += r["n_too_long"]
+        d["duplicates"] += r.get("n_duplicate", 0)
         d["dropped"] += r["n_samples"] - len(r["kept"])
     for d in fams.values():
         d["teacher_pass_rate"] = round(d["samples_passed"] / d["samples"], 4) if d["samples"] else 0.0
@@ -270,7 +288,9 @@ def export_sft(
         "tasks_without_kept_samples": sorted(r["task_id"] for r in rows if not r["kept"]),
         "excluded_sealed_overlap": sorted(excluded_overlap),
         "families": fams,
-        "totals": dict(Counter({k: sum(d[k] for d in fams.values()) for k in ("kept", "dropped", "too_long")})),
+        "totals": dict(
+            Counter({k: sum(d[k] for d in fams.values()) for k in ("kept", "dropped", "too_long", "duplicates")})
+        ),
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
     return manifest
@@ -307,6 +327,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--cache", default=None, help="LLM disk-cache directory")
     ap.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="teacher sampling temperature for local: specs (default: the backend's 0.0, which makes samples identical)",
+    )
+    ap.add_argument(
         "--extra-body",
         default=None,
         help='JSON merged into local: requests, e.g. \'{"chat_template_kwargs": {"enable_thinking": false}}\'',
@@ -318,6 +344,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     dom, seed_art, sim = load_problem(a.problem, seed=a.seed)
     kw = {"extra_body": json.loads(a.extra_body)} if a.extra_body else {}
+    if a.temperature is not None:
+        kw["temperature"] = a.temperature
     teacher = sim if a.teacher == "sim" else get_llm(a.teacher, cache_dir=a.cache, **kw)
     harness = a.harness or seed_art
     try:
