@@ -63,6 +63,7 @@ import os
 import random
 import shutil
 import sys
+import threading
 import time
 import traceback
 import warnings
@@ -377,10 +378,25 @@ class Ctx:
         inner = getattr(llm, "complete", None)
         if inner is None:
             return
+        lock = threading.Lock()
+        inflight = [0]
 
         def complete(*args, **kw):
-            self.check("an LLM call")
-            return inner(*args, **kw)
+            with lock:
+                # a live call takes minutes and is metered only when it ends, so count calls still running at the
+                # average fresh-call price, or every worker starts a call just under the cap and overshoots it
+                fresh = self.calls()[0]
+                avg = self.usd() / fresh if fresh else 0.0
+                if self.cap is not None and self.usd() + inflight[0] * avg >= self.cap:
+                    raise CapReached(
+                        f"spend ${self.usd():.3f} + {inflight[0]} in flight x ${avg:.3f} >= cap ${self.cap:.2f}"
+                    )
+                inflight[0] += 1
+            try:
+                return inner(*args, **kw)
+            finally:
+                with lock:
+                    inflight[0] -= 1
 
         llm.complete = complete
 
