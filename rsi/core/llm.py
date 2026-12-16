@@ -243,7 +243,8 @@ class ClaudeCLI(LLM):
             "--no-session-persistence",
             "--strict-mcp-config",
             "--setting-sources",
-            "",
+            # "" keeps the run hermetic; set RSI_CLAUDE_SETTING_SOURCES=user where the login lives in user settings
+            os.environ.get("RSI_CLAUDE_SETTING_SOURCES", ""),
         ]
         return cmd + ["--effort", self.effort] if self.effort else cmd
 
@@ -273,6 +274,11 @@ class ClaudeCLI(LLM):
                 continue
             if data.get("is_error"):
                 last_err = str(data.get("result") or data.get("subtype") or "is_error")[-500:]
+                if "Not logged in" in last_err:
+                    raise RuntimeError(
+                        f"claude CLI is not logged in ({last_err}). If you can run `claude -p` yourself, the lean "
+                        "--setting-sources '' dropped your login: set RSI_CLAUDE_SETTING_SOURCES=user"
+                    )
                 if _USAGE_LIMIT.search(last_err) and os.environ.get("RSI_EXIT_ON_USAGE_LIMIT"):
                     # account usage limit: every later call fails too, and scoring the empty replies would corrupt
                     # the run; failures are never cached, so stopping here lets a rerun resume from the cache
