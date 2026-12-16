@@ -25,6 +25,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import numpy as np  # noqa: E402
+
 from rsi.core.stats import bootstrap_ci, paired_diff_ci  # noqa: E402
 
 EVAL_ARMS = ("seed", "cot3", "rrsi", "gepa", "metaharness", "autoresearch", "solpi", "dream", "evomap")
@@ -54,6 +56,40 @@ def _ci(x, reps):
 def _diff(ref: dict, arm: dict, ids, reps) -> dict:
     d = paired_diff_ci([ref[i] for i in ids], [arm[i] for i in ids], reps=reps)
     return {k: (round(v, 4) if isinstance(v, float) else v) for k, v in d.items()}
+
+
+def _split_diff(ref: dict, arm: dict, reps: int, seed: int = 0) -> dict | None:
+    """Paired (by task id) arm - seed mean difference, 95% bootstrap CI and P(mean diff > 0); None if no shared task.
+
+    Both inputs are per-task means over the k trials already, so each task counts once."""
+    ids = sorted(set(ref) & set(arm))
+    if not ids:
+        return None
+    d = _diff(ref, arm, ids, reps)
+    d.pop("p_better", None)  # fraction of tasks with a positive difference: not the probability asked for
+    x = np.array([arm[i] - ref[i] for i in ids], float)
+    boot = x[np.random.default_rng(seed).integers(0, len(x), (reps, len(x)))].mean(axis=1)
+    d["p_arm_gt_seed"] = round(float(np.mean(boot > 0)), 4)
+    return d
+
+
+def _splits_vs_seed(arms: dict, mismatched: list, reps: int) -> dict:
+    seed = arms.get("seed")
+    if seed is None or not _usable(seed) or "seed" in mismatched:
+        return {}
+    out = {}
+    for name, o in arms.items():
+        if name == "seed" or name not in EVAL_ARMS or name in mismatched or not _usable(o):
+            continue
+        out[name] = {
+            split: _split_diff(
+                (seed.get("eval") or {}).get(split, {}).get("tasks") or {},
+                (o.get("eval") or {}).get(split, {}).get("tasks") or {},
+                reps,
+            )
+            for split in ("holdout", "ood")
+        }
+    return out
 
 
 def _usable(o: dict) -> bool:
@@ -156,6 +192,7 @@ def merge(d: Path, reps: int = 10000) -> dict:
         "arms": rows,
         "families": fam_rows,
         "paired_extra": extra,
+        "splits_vs_seed": _splits_vs_seed(arms, mismatched, reps),
         "pilot": None
         if not pilot
         else {
@@ -207,6 +244,19 @@ def markdown(m: dict) -> str:
                 f"| {n} | {_fmt_ci(r.get('acc'))} | {r['out_tokens_per_example']:.0f} | "
                 f"{_fmt_tok(r.get('out_tokens_vs_seed'))} | {_money(r.get('usd_per_example'))} |"
             )
+    sp = m.get("splits_vs_seed") or {}
+    if sp:
+        out.append("\n| arm | split | n tasks | diff vs seed [95% CI] | P(>seed) |")
+        out.append("|---|---|---|---|---|")
+        for n, by in sp.items():
+            for split, v in by.items():
+                if v:
+                    out.append(
+                        f"| {n} | {split} | {v['n']} | {v['mean_diff']:+.3f} [{v['lo']:+.3f}, {v['hi']:+.3f}] | "
+                        f"{v['p_arm_gt_seed']:.3f} |"
+                    )
+                else:
+                    out.append(f"| {n} | {split} | 0 | - | - |")
     for k, v in m["paired_extra"].items():
         out.append(f"\n{k}: {_fmt_diff(v)}")
     fams = sorted({f for v in m["families"].values() for f in v})

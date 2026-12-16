@@ -63,6 +63,7 @@ import os
 import random
 import shutil
 import sys
+import threading
 import time
 import traceback
 import warnings
@@ -182,8 +183,8 @@ PROFILES = {
 }
 
 
-class CapReached(RuntimeError):
-    pass
+class CapReached(BaseException):
+    """BaseException so a harness's ``except Exception`` can never swallow the stop and score it as a wrong answer."""
 
 
 # ----- setup --------------------------------------------------------------------------------------------------------
@@ -196,7 +197,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--cap", type=float, default=None, help="USD spend cap for this arm (fresh calls)")
     ap.add_argument("--smoke", action="store_true", help="2 tasks, smallest config: a cheap live check")
     ap.add_argument("--offline", action="store_true", help="mock LLMs (BBHSimModel + offline proposers); no spend")
-    ap.add_argument("--model", default="claude:haiku", help="agent and proposer model (one model for all roles)")
+    ap.add_argument("--model", default="claude:haiku", help="task model (and the proposer unless --proposer-model)")
+    ap.add_argument(
+        "--proposer-model",
+        default=None,
+        help="proposer/improver model (default: same as --model, one shared cached LLM)",
+    )
     ap.add_argument("--cache-dir", default=None, help="shared LLM response cache (default results/<bench>/live_cache)")
     ap.add_argument(
         "--data-cache",
@@ -306,12 +312,17 @@ def make_llms(a, suite, arm: str):
     """(task LLM, proposer LLM): one cached live model for both, or the offline sim + the arm's mock proposer."""
     if not a.offline:
         os.environ.setdefault("RSI_EXIT_ON_USAGE_LIMIT", "1")  # stop (resumably) instead of scoring empty replies
-        llm = get_llm(
-            a.model,
-            cache_dir=str(a.cache_dir),
-            **({"timeout_s": a.llm_timeout, "retries": a.llm_retries} if a.model.startswith("claude:") else {}),
-        )
-        return llm, llm
+
+        def build(model: str):
+            return get_llm(
+                model,
+                cache_dir=str(a.cache_dir),
+                **({"timeout_s": a.llm_timeout, "retries": a.llm_retries} if model.startswith("claude:") else {}),
+            )
+
+        llm = build(a.model)
+        pm = getattr(a, "proposer_model", None)
+        return llm, (llm if not pm or pm == a.model else build(pm))
     from rsi.gepa import AgentQAReflectionLM
     from rsi.harness2 import MockImprover
     from rsi.rrsi.mocks import AgentQAMockLLM
@@ -359,6 +370,35 @@ class Ctx:
         self.extra_calls = 0
         self.phases: list[dict] = []
         self._open: list[str] = []
+        if self.cap is not None:
+            for x in self.llms:  # enforce the cap on every call, not just between phases
+                self._guard(x)
+
+    def _guard(self, llm) -> None:
+        inner = getattr(llm, "complete", None)
+        if inner is None:
+            return
+        lock = threading.Lock()
+        inflight = [0]
+
+        def complete(*args, **kw):
+            with lock:
+                # a live call takes minutes and is metered only when it ends, so count calls still running at the
+                # average fresh-call price, or every worker starts a call just under the cap and overshoots it
+                fresh = self.calls()[0]
+                avg = self.usd() / fresh if fresh else 0.0
+                if self.cap is not None and self.usd() + inflight[0] * avg >= self.cap:
+                    raise CapReached(
+                        f"spend ${self.usd():.3f} + {inflight[0]} in flight x ${avg:.3f} >= cap ${self.cap:.2f}"
+                    )
+                inflight[0] += 1
+            try:
+                return inner(*args, **kw)
+            finally:
+                with lock:
+                    inflight[0] -= 1
+
+        llm.complete = complete
 
     def usd(self) -> float:
         return sum(x.meter.total().cost_usd for x in self.llms) + self.extra_usd
@@ -579,9 +619,9 @@ def _search_metaharness(a, ctx, dom, llm, prop, run_dir: Path):
     if a.offline:
         inner = MockProposer(AgentQALibrary(), seed=0)
     else:
-        base = llm.inner if isinstance(llm, CachedLLM) else llm
+        base = prop.inner if isinstance(prop, CachedLLM) else prop
         if not isinstance(base, ClaudeCLI):
-            raise SystemExit("metaharness uses the coding-agent proposer: pass a claude:* --model")
+            raise SystemExit("metaharness uses the coding-agent proposer: pass a claude:* --model/--proposer-model")
         inner = AgentProposer(base, max_budget_usd=a.mh_session_usd)
     search_cap = ctx.search_cap()
 
@@ -614,7 +654,7 @@ def _search_metaharness(a, ctx, dom, llm, prop, run_dir: Path):
         dom,
         dom.seed_artifact(),
         llm_task=llm,
-        llm_propose=None if a.offline else llm,
+        llm_propose=None if a.offline else prop,
         config=cfg,
         out_dir=str(run_dir),
         proposer=CapGuard(),
@@ -1067,7 +1107,24 @@ ARM_FN = {
 # ----- driver -------------------------------------------------------------------------------------------------------
 
 
+def _budget():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("rsi_budget", ROOT / "scripts" / "budget.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def run_arm(a, arm: str) -> dict:
+    budget = None
+    models = [a.model, getattr(a, "proposer_model", None) or a.model]
+    if not a.offline and any(not m.startswith("mock") for m in models):  # free mock models need no budget
+        # live: the arm's cap must fit in the remaining budget (refuse before any spend)
+        budget = _budget()
+        ok, msg = budget.check(a.cap)
+        if not ok:
+            raise SystemExit(f"budget check failed for arm {arm}: {msg}")
     fam, suite = build_suite(a, arm)
     llm, prop = make_llms(a, suite, arm)
     ctx = Ctx(a, arm, [llm, prop])
@@ -1082,6 +1139,8 @@ def run_arm(a, arm: str) -> dict:
         "mode": "offline" if a.offline else "live",
         "smoke": a.smoke,
         "model": "bbh-sim + mocks" if a.offline else a.model,
+        "task_model": "bbh-sim" if a.offline else a.model,
+        "proposer_model": "mocks" if a.offline else (a.proposer_model or a.model),
         "cap": a.cap,
         "k": a.k,
         "suite": suite_signature(suite, a),
@@ -1100,8 +1159,15 @@ def run_arm(a, arm: str) -> dict:
         out["status"] = "error"
         out["error"] = f"{type(e).__name__}: {e}"
         out["traceback"] = traceback.format_exc(limit=8)
+    except BaseException as e:  # usage-limit exit / Ctrl-C: still ledger what was spent, then propagate
+        if budget is not None:
+            budget.record(arm, a.cap, ctx.usd(), ctx.calls()[0], note=f"interrupted {type(e).__name__}")
+        raise
     out["phases"] = ctx.phases
     out["spend"] = ctx.totals()
+    if budget is not None:
+        fresh, _ = ctx.calls()
+        budget.record(arm, a.cap, ctx.usd(), fresh, note=f"status={out['status']} model={a.model}")
     out["usd"] = round(ctx.usd(), 5)
     out["wall_s"] = round(time.time() - t0, 1)
     n_eval = len(out.get("per_task") or {})
