@@ -165,3 +165,27 @@ def test_live_arm_records_spend(cl, budget, monkeypatch, tmp_path):
     out = cl.run_arm(a, "seed")
     row = json.loads(Path(budget.ledger_path()).read_text().splitlines()[-1])
     assert out["usd"] == 1.25 and row["est_usd_spent"] == 1.25 and row["calls"] == 7 and row["arm"] == "seed"
+
+
+def test_cap_is_enforced_on_every_call_not_just_between_phases(cl):
+    import types
+
+    spent = {"usd": 0.0}
+
+    class Meter:
+        def total(self):
+            return types.SimpleNamespace(cost_usd=spent["usd"], calls=0)
+
+    class Fake:
+        meter = Meter()
+
+        def complete(self, *a, **k):
+            spent["usd"] += 1.0
+            return "ok"
+
+    llm = Fake()
+    ctx = cl.Ctx(types.SimpleNamespace(cap=2.5, eval_reserve=0.3), "seed", [llm])
+    llm.complete(), llm.complete(), llm.complete()  # spend 0, 1, 2 before each call: allowed
+    with pytest.raises(cl.CapReached):
+        llm.complete()  # 3.0 >= 2.5
+    assert ctx.usd() == 3.0

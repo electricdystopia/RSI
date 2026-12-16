@@ -182,8 +182,8 @@ PROFILES = {
 }
 
 
-class CapReached(RuntimeError):
-    pass
+class CapReached(BaseException):
+    """BaseException so a harness's ``except Exception`` can never swallow the stop and score it as a wrong answer."""
 
 
 # ----- setup --------------------------------------------------------------------------------------------------------
@@ -369,6 +369,20 @@ class Ctx:
         self.extra_calls = 0
         self.phases: list[dict] = []
         self._open: list[str] = []
+        if self.cap is not None:
+            for x in self.llms:  # enforce the cap on every call, not just between phases
+                self._guard(x)
+
+    def _guard(self, llm) -> None:
+        inner = getattr(llm, "complete", None)
+        if inner is None:
+            return
+
+        def complete(*args, **kw):
+            self.check("an LLM call")
+            return inner(*args, **kw)
+
+        llm.complete = complete
 
     def usd(self) -> float:
         return sum(x.meter.total().cost_usd for x in self.llms) + self.extra_usd
