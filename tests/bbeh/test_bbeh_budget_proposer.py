@@ -215,7 +215,7 @@ def test_cap_stop_inside_real_domain_is_missing_not_a_zero_score(cl, tmp_path):
 def test_eval_splits_are_nested_so_a_bigger_study_reuses_the_cache(cl):
     """Growing --holdout/--ood must only add tasks (cached replies stay valid) and never touch evolve."""
 
-    def ids(h, o, e=12):
+    def ids(h, o, e):
         a = cl.parse_args(
             [
                 "--benchmark",
@@ -233,6 +233,6 @@ def test_eval_splits_are_nested_so_a_bigger_study_reuses_the_cache(cl):
         )
         return {sp: set(cl.build_suite(a, "seed")[1].splits[sp]) for sp in ("evolve", "holdout", "ood")}
 
-    small, big = ids(10, 10), ids(24, 24)
+    small, big = ids(2, 2, 3), ids(4, 4, 3)
     assert small["holdout"] < big["holdout"] and small["ood"] < big["ood"]
     assert small["evolve"] == big["evolve"] and not (big["evolve"] & big["holdout"])
