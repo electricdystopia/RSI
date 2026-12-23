@@ -189,3 +189,24 @@ def test_cap_is_enforced_on_every_call_not_just_between_phases(cl):
     with pytest.raises(cl.CapReached):
         llm.complete()  # 3.0 >= 2.5
     assert ctx.usd() == 3.0
+
+
+def test_cap_stop_inside_real_domain_is_missing_not_a_zero_score(cl, tmp_path):
+    """A stop raised inside the BBEH harness is caught there; it must not be scored (or cached) as a wrong answer."""
+    import tempfile
+
+    from rsi.core.llm import LLM, CachedLLM, LLMResponse, Usage
+
+    class Paid(LLM):
+        name = "paid"
+
+        def _complete(self, prompt, *, system, max_tokens, seed):
+            return LLMResponse(text="Answer: x", usage=Usage(1, 1, 1, 1.0, 0.0), model="m")
+
+    a = cl.parse_args(["--benchmark", "bbeh", "--arm", "seed", "--model", "claude:haiku", "--cap", "2.5"])
+    _, suite = cl.build_suite(a, "seed")
+    llm = CachedLLM(Paid(), cache_dir=tempfile.mkdtemp())
+    cl.Ctx(a, "seed", [llm])
+    dom = a.P.domain_cls(suite)
+    with pytest.raises(cl.CapReached, match="incomplete"):
+        cl.split_eval(dom, llm, dom.seed_artifact(), "ood", 1, 4)

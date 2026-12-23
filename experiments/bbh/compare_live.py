@@ -183,8 +183,10 @@ PROFILES = {
 }
 
 
-class CapReached(BaseException):
-    """BaseException so a harness's ``except Exception`` can never swallow the stop and score it as a wrong answer."""
+class CapReached(RuntimeError):
+    """Spend cap (or an incomplete evaluation) reached. Raised inside harness code it is caught and recorded as an
+    execution error, so messages start with ``infra:``: the Evaluator then counts the trial as missing and never
+    scores or caches it as a wrong answer; ``split_eval`` turns missing trials back into this stop."""
 
 
 # ----- setup --------------------------------------------------------------------------------------------------------
@@ -389,7 +391,7 @@ class Ctx:
                 avg = self.usd() / fresh if fresh else 0.0
                 if self.cap is not None and self.usd() + inflight[0] * avg >= self.cap:
                     raise CapReached(
-                        f"spend ${self.usd():.3f} + {inflight[0]} in flight x ${avg:.3f} >= cap ${self.cap:.2f}"
+                        f"infra: cap reached: spend ${self.usd():.3f} + {inflight[0]} in flight x ${avg:.3f} >= cap ${self.cap:.2f}"
                     )
                 inflight[0] += 1
             try:
@@ -413,7 +415,7 @@ class Ctx:
 
     def check(self, before: str) -> None:
         if self.cap is not None and self.usd() >= self.cap:
-            raise CapReached(f"spend ${self.usd():.3f} >= cap ${self.cap:.2f} before {before}")
+            raise CapReached(f"infra: cap reached: spend ${self.usd():.3f} >= cap ${self.cap:.2f} before {before}")
 
     def search_cap(self) -> float | None:
         """The methods' own caps compare this to their cumulative LLM meters (all phases of this process, and for
@@ -463,6 +465,8 @@ def split_eval(dom, llm, art: Artifact, split: str, k: int, workers: int) -> dic
     """What ``transfer_report`` computes for one arm and split (same Evaluator, same seeds, so the same cached calls),
     plus per-example answer length and price: mean output tokens per trial and the summed $ of the k trials."""
     r = Evaluator(dom, llm, workers=workers, allow_sealed=True).evaluate(art, split, k)
+    if r.n_missing:  # infra failures or the cap stop: a score over missing trials would be a made-up number
+        raise CapReached(f"incomplete {split} eval: {r.n_missing} of {len(r.trials) * k} trials missing")
     out_tok = {
         tid: (sum(float((t.meta or {}).get("output_tokens", 0)) for t in trs) / len(trs)) if trs else None
         for tid, trs in r.trials.items()
